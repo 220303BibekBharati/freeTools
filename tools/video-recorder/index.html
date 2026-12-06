@@ -92,9 +92,10 @@
     <div id="insecure" class="banner hidden">Screen recording needs a secure page. Open this file in Chrome or Edge, or serve it from <b>http://localhost</b>.</div>
     <div class="viewer" id="viewer">
       <div class="crop-bar hidden" id="cropBar">
-        <span>✂ Drag to select the area to record · drag the box to move it · drag the edges to resize</span>
-        <button class="btn small" id="cropFull">Select all</button>
-        <button class="btn small accent" id="cropDone">✓ Done</button>
+        <span><b>Choose what to record:</b> drag on the screen to select an area, drag the box to move it, pull its edges to resize</span>
+        <button class="btn small" id="cropFull" title="Record the whole screen">⛶ Full screen</button>
+        <button class="btn small accent" id="cropDone" title="Keep this area (Enter)">✓ Use this area</button>
+        <button class="btn small primary" id="cropRec">● Record</button>
       </div>
       <canvas id="out" width="1920" height="1080"></canvas>
       <div class="countdown hidden" id="countdown">3</div>
@@ -335,7 +336,7 @@ async function pickScreen() {
     screenVid.srcObject = stream;
     await screenVid.play().catch(() => {});
     connectSys();
-    if (S.area === 'custom' && S.mode !== 'cam' && screenVid.videoWidth) enterCropEdit();
+    if (S.mode !== 'cam') startAreaStep();
     if (S.sys && !stream.getAudioTracks().length) toast('No system audio shared. For a tab, tick "Share tab audio" in the picker; on Windows, "Share system audio" works for full screens.', 6000);
     updateUI();
     return true;
@@ -516,7 +517,8 @@ function cropPointer(type, e) {
   if (type === 'down') {
     const r = cropPx(), tol = 14 * (W / canvas.getBoundingClientRect().width);
     let hit = Object.entries(cropHandles(r)).find(([, [hx, hy]]) => Math.abs(p.x - hx) <= tol && Math.abs(p.y - hy) <= tol);
-    let kind = hit ? hit[0] : (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h ? 'move' : 'new');
+    const isFull = S.crop.w > 0.995 && S.crop.h > 0.995;
+    let kind = hit ? hit[0] : (!isFull && p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h ? 'move' : 'new');
     cropDrag = { kind, p0: p, r0: r };
     canvas.setPointerCapture(e.pointerId);
     return;
@@ -524,7 +526,7 @@ function cropPointer(type, e) {
   if (type === 'hover') {
     const r = cropPx(), tol = 14 * (W / canvas.getBoundingClientRect().width);
     const hit = Object.entries(cropHandles(r)).find(([, [hx, hy]]) => Math.abs(p.x - hx) <= tol && Math.abs(p.y - hy) <= tol);
-    const inside = p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
+    const inside = !(S.crop.w > 0.995 && S.crop.h > 0.995) && p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
     canvas.style.cursor = hit ? ({ n: 'ns', s: 'ns', e: 'ew', w: 'ew', nw: 'nwse', se: 'nwse', ne: 'nesw', sw: 'nesw' })[hit[0]] + '-resize' : inside ? 'move' : 'crosshair';
     return;
   }
@@ -559,9 +561,19 @@ function enterCropEdit() {
   if (!hasScreenFrame()) { toast('Choose a screen first, then select the area.'); return; }
   cropEdit = true; updateUI();
 }
+function startAreaStep() {
+  if (S.recording || S.mode === 'cam') return;
+  const go = () => {
+    if (S.area !== 'custom') S.crop = { x: 0, y: 0, w: 1, h: 1 };
+    S.area = 'custom'; setSeg('#areaSeg', 'custom');
+    enterCropEdit();
+  };
+  if (screenVid.videoWidth) go(); else screenVid.addEventListener('resize', go, { once: true });
+}
 function exitCropEdit() {
   if (!cropEdit) return;
   cropEdit = false; cropDrag = null; canvas.style.cursor = 'default';
+  if (S.crop.w > 0.995 && S.crop.h > 0.995) { S.crop = { x: 0, y: 0, w: 1, h: 1 }; S.area = 'full'; setSeg('#areaSeg', 'full'); }
   save(); ensureSize();
   if (S.cam.pos) placeCam(S.cam.pos);
   updateUI();
@@ -656,7 +668,7 @@ async function startRecording() {
   getAC();
   if (S.mode !== 'cam' && !S.screenStream) {
     if (!(await pickScreen())) return;
-    if (S.area === 'custom') { toast('Adjust the area to record, then press Start recording.'); return; }
+    toast('Choose the area to record, then press ● Record.'); return;
   }
   if (S.mode !== 'screen' && !S.camStream) { await startCam(); if (S.mode === 'cam' && !S.camStream) return; }
   if (S.micOn && !S.micStream) await startMic();
@@ -740,6 +752,7 @@ function addResult(blob, { ext, W, H, start, duration }) {
 }
 
 // ---------- UI ----------
+function setSeg(id, value) { document.querySelectorAll(id + ' button').forEach(b => b.classList.toggle('on', b.dataset.v === String(value))); }
 function seg(id, value, onChange) {
   const el = $(id);
   el.querySelectorAll('button').forEach(b => {
@@ -820,13 +833,14 @@ seg('#fpsSeg', S.fps, v => { S.fps = +v; save(); startClock(); updateUI();
 seg('#qSeg', S.quality, v => { S.quality = v; save(); updateUI(); });
 seg('#areaSeg', S.area, v => {
   S.area = v; save();
-  if (v === 'custom') { updateUI(); if (hasScreenFrame()) enterCropEdit(); }
+  if (v === 'custom') { updateUI(); if (hasScreenFrame()) enterCropEdit(); else toast('Choose a screen, then select the area.'); }
   else { cropEdit = false; updateUI(); ensureSize(); if (S.cam.pos) placeCam(S.cam.pos); }
 });
 seg('#ratioSeg', S.ratio, v => { S.ratio = v; applyRatio(); save(); updateCropInfo(); });
 $('#cropEditBtn').onclick = () => cropEdit ? exitCropEdit() : enterCropEdit();
 $('#cropDone').onclick = exitCropEdit;
-$('#cropFull').onclick = () => { S.crop = { x: 0, y: 0, w: 1, h: 1 }; applyRatio(); updateCropInfo(); };
+$('#cropFull').onclick = () => { S.crop = { x: 0, y: 0, w: 1, h: 1 }; exitCropEdit(); };
+$('#cropRec').onclick = startRecording;
 
 $('#camSize').oninput = e => { S.cam.size = e.target.value / 100; $('#camSizeV').textContent = e.target.value + '%'; if (S.cam.pos) placeCam(S.cam.pos); save(); };
 $('#camBorder').oninput = e => { S.cam.border = +e.target.value; save(); };
