@@ -5,6 +5,7 @@ Records your screen, microphone and webcam at the same time, entirely in the bro
 ## Features
 
 - **Screen + Cam**, **Screen only** or **Camera only** modes
+- **Custom area:** record only part of the screen. Drag a box, move or resize it, and optionally lock the ratio to 16:9, 9:16, 1:1 or 4:3
 - Webcam overlay shapes: circle, rounded, square, wide 16:9 and portrait 3:4
 - Drag the camera anywhere in the preview, scroll to resize, or snap to one of 9 positions
 - Camera border colour and width, mirror, and drop shadow
@@ -20,7 +21,7 @@ Records your screen, microphone and webcam at the same time, entirely in the bro
 |-----|--------|
 | `Alt` + `R` | Start / stop recording |
 | `Alt` + `P` | Pause / resume |
-| `Esc` | Cancel the countdown |
+| `Esc` | Cancel the countdown / finish adjusting the area |
 
 ## Tips
 

@@ -34,6 +34,7 @@
   .viewer{position:relative;display:flex;align-items:center;justify-content:center;background:#07080b;border:1px solid var(--line);border-radius:14px;padding:12px;min-height:300px}
   canvas#out{display:block;max-width:100%;max-height:calc(100vh - 200px);width:auto;height:auto;border-radius:6px;background:#000;touch-action:none}
   .hint{color:var(--muted);font-size:12.5px;text-align:center}
+  .crop-bar{position:absolute;top:18px;left:50%;transform:translateX(-50%);z-index:5;display:flex;align-items:center;gap:10px;background:#13161eee;border:1px solid #3a4152;border-radius:12px;padding:8px 10px 8px 14px;font-size:13px;box-shadow:0 10px 30px #0008;max-width:calc(100% - 40px)}
   .countdown{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:140px;font-weight:800;color:#fff;background:#0009;border-radius:14px;text-shadow:0 6px 30px #000}
 
   aside{width:350px;flex:none;border-left:1px solid var(--line);background:var(--panel);overflow-y:auto;padding:14px}
@@ -90,10 +91,15 @@
   <section class="stage">
     <div id="insecure" class="banner hidden">Screen recording needs a secure page. Open this file in Chrome or Edge, or serve it from <b>http://localhost</b>.</div>
     <div class="viewer" id="viewer">
+      <div class="crop-bar hidden" id="cropBar">
+        <span>✂ Drag to select the area to record · drag the box to move it · drag the edges to resize</span>
+        <button class="btn small" id="cropFull">Select all</button>
+        <button class="btn small accent" id="cropDone">✓ Done</button>
+      </div>
       <canvas id="out" width="1920" height="1080"></canvas>
       <div class="countdown hidden" id="countdown">3</div>
     </div>
-    <div class="hint">Drag your camera in the preview to move it · Scroll over it to resize · <kbd>Alt</kbd>+<kbd>R</kbd> record/stop · <kbd>Alt</kbd>+<kbd>P</kbd> pause</div>
+    <div class="hint">Drag your camera in the preview to move it · Scroll over it to resize · Use <b>Custom area</b> to record only part of the screen · <kbd>Alt</kbd>+<kbd>R</kbd> record/stop · <kbd>Alt</kbd>+<kbd>P</kbd> pause</div>
     <div class="results hidden" id="results">
       <h2>Recordings</h2>
       <div class="cards" id="cards"></div>
@@ -115,6 +121,17 @@
       <label class="check" id="sysRow"><input type="checkbox" id="sysAudio"> Record system / tab audio</label>
       <div class="row" id="sysVolRow"><label class="l">System vol</label><input type="range" id="sysVol" min="0" max="150" value="100"><span class="val" id="sysVolV">100%</span></div>
       <div class="src-info" id="srcInfo">No screen selected</div>
+      <div id="areaBox">
+        <div class="row" style="margin-top:14px"><label class="l">Area</label>
+          <div class="seg" id="areaSeg"><button data-v="full">Full screen</button><button data-v="custom">✂ Custom area</button></div>
+        </div>
+        <div id="cropBox">
+          <div class="row"><label class="l">Ratio</label>
+            <div class="seg" id="ratioSeg"><button data-v="free">Free</button><button data-v="16:9">16:9</button><button data-v="9:16">9:16</button><button data-v="1:1">1:1</button><button data-v="4:3">4:3</button></div>
+          </div>
+          <div class="row"><button class="btn" id="cropEditBtn" style="flex:none">✏ Adjust area</button><span class="src-info" id="cropInfo" style="margin:0"></span></div>
+        </div>
+      </div>
     </div>
 
     <div class="panel" id="camPanel">
@@ -191,6 +208,7 @@ const S = {
   sys: true, sysVol: 100, micOn: true, micVol: 100, ns: true,
   cam: { cx: 0.85, cy: 0.78, size: 0.28, shape: 'circle', border: 4, color: '#ffffff', mirror: true, shadow: true, pos: 'br' },
   camId: '', micId: '',
+  area: 'full', crop: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }, ratio: 'free',
   screenStream: null, camStream: null, micStream: null,
   recording: false, paused: false, locked: null,
 };
@@ -200,8 +218,8 @@ try {
   Object.assign(S, rest); Object.assign(S.cam, cam || {});
 } catch {}
 const save = () => {
-  const { mode, fps, maxH, quality, fmt, countdown, sys, sysVol, micOn, micVol, ns, cam, camId, micId } = S;
-  localStorage.setItem('hdrec.v1', JSON.stringify({ mode, fps, maxH, quality, fmt, countdown, sys, sysVol, micOn, micVol, ns, cam, camId, micId }));
+  const { mode, fps, maxH, quality, fmt, countdown, sys, sysVol, micOn, micVol, ns, cam, camId, micId, area, crop, ratio } = S;
+  localStorage.setItem('hdrec.v1', JSON.stringify({ mode, fps, maxH, quality, fmt, countdown, sys, sysVol, micOn, micVol, ns, cam, camId, micId, area, crop, ratio }));
 };
 
 function toast(msg, ms = 3500) {
@@ -317,6 +335,7 @@ async function pickScreen() {
     screenVid.srcObject = stream;
     await screenVid.play().catch(() => {});
     connectSys();
+    if (S.area === 'custom' && S.mode !== 'cam' && screenVid.videoWidth) enterCropEdit();
     if (S.sys && !stream.getAudioTracks().length) toast('No system audio shared. For a tab, tick "Share tab audio" in the picker; on Windows, "Share system audio" works for full screens.', 6000);
     updateUI();
     return true;
@@ -333,9 +352,19 @@ function clearScreen(silent) {
 // ---------- Layout & drawing ----------
 const ASPECT = { circle: 1, rounded: 1, square: 1, wide: 16 / 9, tall: 3 / 4 };
 
+// ---------- Custom recording area (crop), stored as fractions of the shared screen ----------
+let cropEdit = false, cropDrag = null;
+const RATIOS = { free: 0, '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:3': 4 / 3 };
+const hasScreenFrame = () => S.screenStream && screenVid.videoWidth;
+const cropActive = () => S.mode !== 'cam' && S.area === 'custom' && !cropEdit && hasScreenFrame();
+
 function baseSize() {
   if (S.mode === 'cam') return camVid.videoWidth ? [camVid.videoWidth, camVid.videoHeight] : [1280, 720];
-  if (S.screenStream && screenVid.videoWidth) return [screenVid.videoWidth, screenVid.videoHeight];
+  if (hasScreenFrame()) {
+    const vw = screenVid.videoWidth, vh = screenVid.videoHeight;
+    if (cropActive()) return [Math.max(2, S.crop.w * vw), Math.max(2, S.crop.h * vh)];
+    return [vw, vh];
+  }
   return [1920, 1080];
 }
 function ensureSize() {
@@ -416,10 +445,126 @@ function render() {
   if (S.mode === 'cam') {
     if (hasCam) drawCover(camVid, 0, 0, W, H, S.cam.mirror); else placeholder(W, H, 'Waiting for camera…');
   } else {
-    if (hasScreen) drawContain(screenVid, W, H);
+    if (hasScreen && cropActive()) {
+      const vw = screenVid.videoWidth, vh = screenVid.videoHeight, c = S.crop;
+      ctx.drawImage(screenVid, c.x * vw, c.y * vh, c.w * vw, c.h * vh, 0, 0, W, H);
+    } else if (hasScreen) drawContain(screenVid, W, H);
     else placeholder(W, H, 'Click "Choose screen / window / tab" to start');
-    if (S.mode === 'both' && hasCam) drawCam(W, H);
+    if (cropEdit && hasScreen) drawCropEditor(W, H);
+    else if (S.mode === 'both' && hasCam) drawCam(W, H);
   }
+}
+
+// Crop rectangle in canvas pixels (while editing, the canvas shows the whole screen)
+// Pixel space for the crop: the canvas while editing (it shows the whole screen), otherwise the screen itself
+const cropSpace = () => cropEdit || !hasScreenFrame() ? [canvas.width, canvas.height] : [screenVid.videoWidth, screenVid.videoHeight];
+const cropPx = ([W, H] = cropSpace()) => ({ x: S.crop.x * W, y: S.crop.y * H, w: S.crop.w * W, h: S.crop.h * H });
+function cropHandles(r) {
+  const { x, y, w, h } = r, mx = x + w / 2, my = y + h / 2;
+  return { nw: [x, y], n: [mx, y], ne: [x + w, y], e: [x + w, my], se: [x + w, y + h], s: [mx, y + h], sw: [x, y + h], w: [x, my] };
+}
+function drawCropEditor(W, H) {
+  const r = cropPx([W, H]), k = W / canvas.getBoundingClientRect().width || 1;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fill('evenodd');
+  ctx.lineWidth = 2 * k; ctx.strokeStyle = '#6d8cff'; ctx.setLineDash([8 * k, 5 * k]);
+  ctx.strokeRect(r.x, r.y, r.w, r.h); ctx.setLineDash([]);
+  // rule-of-thirds guides
+  ctx.lineWidth = 1 * k; ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.beginPath();
+  for (let i = 1; i < 3; i++) {
+    ctx.moveTo(r.x + r.w * i / 3, r.y); ctx.lineTo(r.x + r.w * i / 3, r.y + r.h);
+    ctx.moveTo(r.x, r.y + r.h * i / 3); ctx.lineTo(r.x + r.w, r.y + r.h * i / 3);
+  }
+  ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#6d8cff'; ctx.lineWidth = 2 * k;
+  Object.values(cropHandles(r)).forEach(([hx, hy]) => { ctx.beginPath(); ctx.rect(hx - 6 * k, hy - 6 * k, 12 * k, 12 * k); ctx.fill(); ctx.stroke(); });
+  // size label in real screen pixels
+  const vw = screenVid.videoWidth, vh = screenVid.videoHeight;
+  const label = `${Math.round(S.crop.w * vw)} × ${Math.round(S.crop.h * vh)}`;
+  ctx.font = `600 ${Math.round(14 * k)}px system-ui, sans-serif`; ctx.textBaseline = 'top'; ctx.textAlign = 'left';
+  const tw = ctx.measureText(label).width + 16 * k, ly = r.y > 34 * k ? r.y - 30 * k : r.y + 8 * k;
+  ctx.fillStyle = '#6d8cff'; ctx.fillRect(r.x, ly, tw, 24 * k);
+  ctx.fillStyle = '#fff'; ctx.fillText(label, r.x + 8 * k, ly + 5 * k);
+  ctx.restore();
+}
+
+// Fit a rect into the canvas, keeping the chosen aspect ratio
+function setCropPx(x, y, w, h) {
+  const [W, H] = cropSpace(), min = Math.max(32, W * 0.03);
+  const ar = RATIOS[S.ratio];
+  w = Math.max(min, w); h = Math.max(min, h);
+  if (ar) { if (w / h > ar) w = h * ar; else h = w / ar; }
+  if (w > W) { const s = W / w; w *= s; h *= s; }
+  if (h > H) { const s = H / h; w *= s; h *= s; }
+  x = clamp(x, 0, W - w); y = clamp(y, 0, H - h);
+  S.crop = { x: x / W, y: y / H, w: w / W, h: h / H };
+}
+function applyRatio() {
+  if (!hasScreenFrame()) return;
+  const [W, H] = cropSpace(), r = cropPx([W, H]), ar = RATIOS[S.ratio];
+  if (!ar) return;
+  let w = r.w, h = w / ar;
+  if (h > H) { h = H; w = h * ar; }
+  if (w > W) { w = W; h = w / ar; }
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  setCropPx(cx - w / 2, cy - h / 2, w, h);
+}
+
+function cropPointer(type, e) {
+  const p = pt(e), W = canvas.width, H = canvas.height;
+  if (type === 'down') {
+    const r = cropPx(), tol = 14 * (W / canvas.getBoundingClientRect().width);
+    let hit = Object.entries(cropHandles(r)).find(([, [hx, hy]]) => Math.abs(p.x - hx) <= tol && Math.abs(p.y - hy) <= tol);
+    let kind = hit ? hit[0] : (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h ? 'move' : 'new');
+    cropDrag = { kind, p0: p, r0: r };
+    canvas.setPointerCapture(e.pointerId);
+    return;
+  }
+  if (type === 'hover') {
+    const r = cropPx(), tol = 14 * (W / canvas.getBoundingClientRect().width);
+    const hit = Object.entries(cropHandles(r)).find(([, [hx, hy]]) => Math.abs(p.x - hx) <= tol && Math.abs(p.y - hy) <= tol);
+    const inside = p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
+    canvas.style.cursor = hit ? ({ n: 'ns', s: 'ns', e: 'ew', w: 'ew', nw: 'nwse', se: 'nwse', ne: 'nesw', sw: 'nesw' })[hit[0]] + '-resize' : inside ? 'move' : 'crosshair';
+    return;
+  }
+  // move
+  const { kind, p0, r0 } = cropDrag, dx = p.x - p0.x, dy = p.y - p0.y, ar = RATIOS[S.ratio];
+  if (kind === 'move') { setCropPx(r0.x + dx, r0.y + dy, r0.w, r0.h); return; }
+  if (kind === 'new') {
+    let w = Math.abs(dx), h = Math.abs(dy);
+    if (ar) { if (w / h > ar) h = w / ar; else w = h * ar; }
+    const x = dx < 0 ? p0.x - w : p0.x, y = dy < 0 ? p0.y - h : p0.y;
+    if (w > 4 || h > 4) setCropPx(clamp(x, 0, W), clamp(y, 0, H), w, h);
+    return;
+  }
+  let l = r0.x, t = r0.y, rt = r0.x + r0.w, b = r0.y + r0.h;
+  if (kind.includes('w')) l = clamp(l + dx, 0, rt - 32);
+  if (kind.includes('e')) rt = clamp(rt + dx, l + 32, W);
+  if (kind.includes('n')) t = clamp(t + dy, 0, b - 32);
+  if (kind.includes('s')) b = clamp(b + dy, t + 32, H);
+  let w = rt - l, h = b - t;
+  if (ar) {
+    if (kind === 'n' || kind === 's') { w = h * ar; l = r0.x + r0.w / 2 - w / 2; }
+    else if (kind === 'e' || kind === 'w') { h = w / ar; t = r0.y + r0.h / 2 - h / 2; }
+    else h = w / ar;
+    if (kind.includes('n')) t = b - h;
+    if (kind.includes('w')) l = rt - w;
+  }
+  setCropPx(l, t, w, h);
+}
+
+function enterCropEdit() {
+  if (S.recording || S.mode === 'cam') return;
+  if (!hasScreenFrame()) { toast('Choose a screen first, then select the area.'); return; }
+  cropEdit = true; updateUI();
+}
+function exitCropEdit() {
+  if (!cropEdit) return;
+  cropEdit = false; cropDrag = null; canvas.style.cursor = 'default';
+  save(); ensureSize();
+  if (S.cam.pos) placeCam(S.cam.pos);
+  updateUI();
 }
 
 // Frame clock driven by a Worker, so drawing keeps going when this tab is in the background
@@ -446,20 +591,25 @@ function useFallback() {
 // ---------- Drag / resize camera on the preview ----------
 let drag = null;
 const pt = e => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * canvas.width / r.width, y: (e.clientY - r.top) * canvas.height / r.height }; };
-const inCam = p => { if (S.mode !== 'both' || !S.camStream) return false; const r = camRect(); return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; };
+const inCam = p => { if (cropEdit || S.mode !== 'both' || !S.camStream) return false; const r = camRect(); return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; };
 canvas.addEventListener('pointerdown', e => {
+  if (cropEdit) { cropPointer('down', e); return; }
   const p = pt(e); if (!inCam(p)) return;
   const r = camRect(); drag = { dx: p.x - (r.x + r.w / 2), dy: p.y - (r.y + r.h / 2) };
   canvas.setPointerCapture(e.pointerId); canvas.style.cursor = 'grabbing';
 });
 canvas.addEventListener('pointermove', e => {
+  if (cropEdit) { cropPointer(cropDrag ? 'move' : 'hover', e); return; }
   const p = pt(e);
   if (!drag) { canvas.style.cursor = inCam(p) ? 'grab' : 'default'; return; }
   const { w, h } = camRect(), W = canvas.width, H = canvas.height;
   S.cam.cx = clamp(p.x - drag.dx, w / 2, W - w / 2) / W;
   S.cam.cy = clamp(p.y - drag.dy, h / 2, H - h / 2) / H;
 });
-const endDrag = () => { if (drag) { drag = null; canvas.style.cursor = 'grab'; save(); } };
+const endDrag = () => {
+  if (cropDrag) { cropDrag = null; updateCropInfo(); return; }
+  if (drag) { drag = null; canvas.style.cursor = 'grab'; save(); }
+};
 canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
 canvas.addEventListener('wheel', e => {
   if (!inCam(pt(e))) return;
@@ -504,15 +654,20 @@ async function startRecording() {
   if (S.recording || cancelCountdown) return;
   if (!supported.length) return toast('Your browser cannot record video. Use Chrome or Edge.');
   getAC();
-  if (S.mode !== 'cam' && !S.screenStream) { if (!(await pickScreen())) return; }
+  if (S.mode !== 'cam' && !S.screenStream) {
+    if (!(await pickScreen())) return;
+    if (S.area === 'custom') { toast('Adjust the area to record, then press Start recording.'); return; }
+  }
   if (S.mode !== 'screen' && !S.camStream) { await startCam(); if (S.mode === 'cam' && !S.camStream) return; }
   if (S.micOn && !S.micStream) await startMic();
+  exitCropEdit();
   updateUI();
   if (S.countdown && !(await countdown(3))) return;
 
   const fmt = currentFormat();
   let vTrack, W, H;
-  const direct = S.mode === 'screen' && !S.maxH;   // no overlay → record the raw screen track for best quality
+  // no overlay and no crop → record the raw screen track for best quality
+  const direct = S.mode === 'screen' && !S.maxH && S.area !== 'custom';
   if (direct) {
     vTrack = S.screenStream.getVideoTracks()[0];
     const st = vTrack.getSettings(); W = st.width || screenVid.videoWidth; H = st.height || screenVid.videoHeight;
@@ -602,8 +757,13 @@ function syncCamUI() {
 
 function updateOutInfo() {
   const fmt = currentFormat();
-  const direct = S.mode === 'screen' && !S.maxH && S.screenStream;
-  const W = direct ? screenVid.videoWidth : canvas.width, H = direct ? screenVid.videoHeight : canvas.height;
+  let W = canvas.width, H = canvas.height;
+  if (S.mode !== 'cam' && hasScreenFrame()) {
+    const vw = screenVid.videoWidth, vh = screenVid.videoHeight;
+    [W, H] = S.area === 'custom' ? [S.crop.w * vw, S.crop.h * vh] : [vw, vh];
+    if (S.maxH && H > S.maxH) { W = W * S.maxH / H; H = S.maxH; }
+    W = Math.round(W / 2) * 2; H = Math.round(H / 2) * 2;
+  }
   $('#outInfo').textContent = `Output: ${W}×${H} @ ${S.fps} fps · ~${(bitrate(W, H) / 1e6).toFixed(1)} Mbps${fmt ? ' · ' + fmt.ext.toUpperCase() : ''}`;
 }
 
@@ -633,6 +793,22 @@ function updateUI() {
     const audio = S.screenStream.getAudioTracks().length ? ' · with audio' : ' · no system audio';
     $('#srcInfo').textContent = `${kind} · ${st.width || '?'}×${st.height || '?'}${audio}`;
   } else $('#srcInfo').textContent = 'No screen selected';
+
+  // Recording area
+  $('#areaBox').classList.toggle('hidden', !screenMode);
+  $('#cropBox').classList.toggle('hidden', S.area !== 'custom');
+  document.querySelectorAll('#areaSeg button, #ratioSeg button, #cropEditBtn').forEach(el => el.disabled = lockSetup);
+  if (cropEdit && (lockSetup || !screenMode || !hasScreenFrame() || S.area !== 'custom')) { cropEdit = false; cropDrag = null; }
+  $('#cropBar').classList.toggle('hidden', !cropEdit);
+  $('#cropEditBtn').textContent = cropEdit ? '✓ Done adjusting' : '✏ Adjust area';
+  updateCropInfo();
+  updateOutInfo();
+}
+
+function updateCropInfo() {
+  if (!hasScreenFrame()) { $('#cropInfo').textContent = 'Choose a screen first'; return; }
+  const vw = screenVid.videoWidth, vh = screenVid.videoHeight, c = S.crop;
+  $('#cropInfo').textContent = `${Math.round(c.w * vw)}×${Math.round(c.h * vh)} at ${Math.round(c.x * vw)}, ${Math.round(c.y * vh)}`;
   updateOutInfo();
 }
 
@@ -642,6 +818,15 @@ seg('#shapeSeg', S.cam.shape, v => { S.cam.shape = v; if (S.cam.pos) placeCam(S.
 seg('#fpsSeg', S.fps, v => { S.fps = +v; save(); startClock(); updateUI();
   if (S.screenStream) S.screenStream.getVideoTracks()[0].applyConstraints({ frameRate: { ideal: S.fps, max: S.fps } }).catch(() => {}); });
 seg('#qSeg', S.quality, v => { S.quality = v; save(); updateUI(); });
+seg('#areaSeg', S.area, v => {
+  S.area = v; save();
+  if (v === 'custom') { updateUI(); if (hasScreenFrame()) enterCropEdit(); }
+  else { cropEdit = false; updateUI(); ensureSize(); if (S.cam.pos) placeCam(S.cam.pos); }
+});
+seg('#ratioSeg', S.ratio, v => { S.ratio = v; applyRatio(); save(); updateCropInfo(); });
+$('#cropEditBtn').onclick = () => cropEdit ? exitCropEdit() : enterCropEdit();
+$('#cropDone').onclick = exitCropEdit;
+$('#cropFull').onclick = () => { S.crop = { x: 0, y: 0, w: 1, h: 1 }; applyRatio(); updateCropInfo(); };
 
 $('#camSize').oninput = e => { S.cam.size = e.target.value / 100; $('#camSizeV').textContent = e.target.value + '%'; if (S.cam.pos) placeCam(S.cam.pos); save(); };
 $('#camBorder').oninput = e => { S.cam.border = +e.target.value; save(); };
@@ -692,6 +877,7 @@ document.addEventListener('keydown', e => {
   if (e.altKey && e.code === 'KeyR') { e.preventDefault(); S.recording || cancelCountdown ? stopRecording() : startRecording(); }
   if (e.altKey && e.code === 'KeyP') { e.preventDefault(); togglePause(); }
   if (e.key === 'Escape' && cancelCountdown) cancelCountdown();
+  if ((e.key === 'Escape' || (e.key === 'Enter' && e.target === document.body)) && cropEdit) { e.preventDefault(); exitCropEdit(); }
 });
 window.addEventListener('beforeunload', e => {
   if (S.recording || $('#cards').children.length) { e.preventDefault(); e.returnValue = ''; }
